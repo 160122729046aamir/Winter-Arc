@@ -16,6 +16,7 @@ import {
 import { usePlanner } from '../../context/PlannerContext';
 import { useTheme } from '../../context/ThemeContext';
 import { useTimer, formatClock } from '../../context/TimerContext';
+import UserMenu from './UserMenu';
 
 export default function Navbar({ onMobileMenuToggle, isMobileMenuOpen }) {
   const { currentChallengeDay, stats, xp, journeyStatus, days } = usePlanner();
@@ -126,6 +127,9 @@ export default function Navbar({ onMobileMenuToggle, isMobileMenuOpen }) {
           >
             {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-300" /> : <Moon className="w-4 h-4 text-indigo-500" />}
           </button>
+
+          {/* Account menu: name, save status, log out */}
+          <UserMenu />
         </div>
       </div>
     </header>

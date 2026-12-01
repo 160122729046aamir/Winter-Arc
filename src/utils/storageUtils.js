@@ -105,12 +105,17 @@ export function hydrateState(parsed, defaultState) {
     };
   });
 
+  const { customVideos, ...parsedRest } = parsed;
   const base = {
     ...defaultState,
-    ...parsed,
+    ...parsedRest,
     schemaVersion: SCHEMA_VERSION,
     days,
     settings,
+    // Cloud saves keep only custom videos; older local saves kept the whole playlist objects
+    playlists: customVideos
+      ? mergeCustomVideos(defaultState.playlists, customVideos)
+      : (parsed.playlists || defaultState.playlists),
     studySessions: Array.isArray(parsed.studySessions) ? parsed.studySessions : [],
     restDates: Array.isArray(parsed.restDates) ? parsed.restDates : [],
     completedProjects: parsed.completedProjects && typeof parsed.completedProjects === 'object'
@@ -138,6 +143,59 @@ export function hydrateState(parsed, defaultState) {
   return base;
 }
 
+function mergeCustomVideos(defaultPlaylists, customVideos) {
+  const out = { ...defaultPlaylists };
+  Object.entries(customVideos || {}).forEach(([key, videos]) => {
+    const pl = out[key];
+    if (!pl || !Array.isArray(videos) || videos.length === 0) return;
+    const ids = new Set((pl.videos || []).map((v) => v.id));
+    const merged = [...(pl.videos || []), ...videos.filter((v) => v && v.id && !ids.has(v.id))];
+    out[key] = { ...pl, videos: merged, totalVideos: merged.length };
+  });
+  return out;
+}
+
+/**
+ * The part of the state that belongs to the user (what gets saved to the account).
+ * Curriculum content (lecture titles, videos, exercises, playlists) is left out because
+ * it always comes from the app's code.
+ */
+export function compactState(state) {
+  const { playlists, ...rest } = state;
+  return {
+    ...rest,
+    days: (state.days || []).map((d) => {
+      const out = { day: d.day, date: d.date };
+      PROGRESS_FIELDS.forEach((k) => { if (d[k] !== undefined) out[k] = d[k]; });
+      return out;
+    }),
+    customVideos: Object.fromEntries(
+      Object.entries(playlists || {}).map(([k, pl]) => [k, (pl.videos || []).filter((v) => v.isCustom)])
+    )
+  };
+}
+
+/** localStorage key holding one account's offline copy of its progress. */
+export const userCacheKey = (userId) => `winter_arc_state_${userId}`;
+export const userVersionKey = (userId) => `winter_arc_sync_version_${userId}`;
+export const LEGACY_STORAGE_KEY = 'winter_arc_60_days_state_v1';
+
+export function hasStoredState(key) {
+  try {
+    return Boolean(localStorage.getItem(key));
+  } catch {
+    return false;
+  }
+}
+
+export function removeStoredState(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
 function readLegacyJson(key) {
   try {
     const raw = localStorage.getItem(key);
@@ -157,9 +215,9 @@ function readLegacyCompletedProjects() {
   }
 }
 
-export function loadStoredState(defaultState) {
+export function loadStoredState(defaultState, key = STORAGE_KEY) {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return defaultState;
     return hydrateState(JSON.parse(raw), defaultState);
   } catch (err) {
@@ -168,9 +226,9 @@ export function loadStoredState(defaultState) {
   }
 }
 
-export function saveStateToStorage(state) {
+export function saveStateToStorage(state, key = STORAGE_KEY) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(key, JSON.stringify(state));
   } catch (err) {
     console.error('Failed to save state to LocalStorage:', err);
   }
