@@ -368,7 +368,7 @@ export default function SettingsPage() {
           Data Persistence & JSON Backups
         </h3>
         <p className="text-xs text-slate-400 leading-relaxed">
-          Your progress, quiz submissions, study hours, and pause history are stored persistently in browser LocalStorage. Export a full JSON backup to save or transfer to another device.
+          Your progress, quiz answers, study hours and pause history are saved to your account automatically, so you can log in on any device. You can also export a JSON backup file.
         </p>
 
         <div className="flex flex-wrap items-center gap-3 pt-2">

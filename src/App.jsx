@@ -1,9 +1,11 @@
 import React, { useState, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
+import { CloudOff } from 'lucide-react';
 import { ThemeProvider } from './context/ThemeContext';
-import { PlannerProvider } from './context/PlannerContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { TimerProvider } from './context/TimerContext';
+import ProgressGate, { FullScreenMessage } from './components/common/ProgressGate';
 import Navbar from './components/common/Navbar';
 import Sidebar from './components/common/Sidebar';
 import ErrorBoundary from './components/common/ErrorBoundary';
@@ -21,6 +23,7 @@ const StudyTimerPage = lazy(() => import('./pages/StudyTimerPage'));
 const NotesRevisionPage = lazy(() => import('./pages/NotesRevisionPage'));
 const AchievementsPage = lazy(() => import('./pages/AchievementsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+const AuthPage = lazy(() => import('./pages/AuthPage'));
 
 // Opacity + small lift only. No filter, and transform resolves to `none` when settled,
 // so `fixed` modals inside pages keep the viewport as their containing block.
@@ -62,6 +65,8 @@ function AnimatedRoutes() {
             <Route path="/notes" element={<NotesRevisionPage />} />
             <Route path="/achievements" element={<AchievementsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/login" element={<Navigate to="/" replace />} />
+            <Route path="/signup" element={<Navigate to="/" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
@@ -115,19 +120,54 @@ function AppLayout() {
   );
 }
 
+// Logged out → only Login / Signup. Logged in → load progress from the account, then the app.
+function Root() {
+  const { status, error, retry } = useAuth();
+
+  if (status === 'loading') return <FullScreenMessage title="Loading…" />;
+
+  if (status === 'error') {
+    return (
+      <FullScreenMessage icon={CloudOff} spin={false} title="Can't reach the server" text={error}>
+        <button onClick={retry} className="mt-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold">
+          Try again
+        </button>
+      </FullScreenMessage>
+    );
+  }
+
+  if (status === 'guest') {
+    return (
+      <Suspense fallback={<FullScreenMessage title="Loading…" />}>
+        <Routes>
+          <Route path="/login" element={<AuthPage mode="login" />} />
+          <Route path="/signup" element={<AuthPage mode="signup" />} />
+          <Route path="*" element={<Navigate to="/login" replace />} />
+        </Routes>
+      </Suspense>
+    );
+  }
+
+  return (
+    <ProgressGate>
+      <TimerProvider>
+        <AppLayout />
+      </TimerProvider>
+    </ProgressGate>
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
       <ThemeProvider>
-        <PlannerProvider>
-          <BrowserRouter>
-            <MotionConfig reducedMotion="user">
-              <TimerProvider>
-                <AppLayout />
-              </TimerProvider>
-            </MotionConfig>
-          </BrowserRouter>
-        </PlannerProvider>
+        <BrowserRouter>
+          <MotionConfig reducedMotion="user">
+            <AuthProvider>
+              <Root />
+            </AuthProvider>
+          </MotionConfig>
+        </BrowserRouter>
       </ThemeProvider>
     </ErrorBoundary>
   );

@@ -26,9 +26,11 @@ import {
   exportStateAsJSON,
   parseAndValidateImportJSON,
   hydrateState,
+  compactState,
   FIXED_CHALLENGE_START_DATE,
   SCHEMA_VERSION
 } from '../utils/storageUtils';
+import { api } from '../api/client';
 
 const PlannerContext = createContext();
 
@@ -37,7 +39,7 @@ const DEFAULT_STUDY_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // ---------------------------------------------------------------------------
 // Initial state
 // ---------------------------------------------------------------------------
-const buildInitialState = () => {
+export const buildInitialState = () => {
   setStudyWeekdays(DEFAULT_STUDY_DAYS);
   const startDate = FIXED_CHALLENGE_START_DATE;
   return {
@@ -215,8 +217,14 @@ const fireConfetti = () => {
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
-export function PlannerProvider({ children }) {
-  const [state, setState] = useState(() => loadStoredState(buildInitialState()));
+/**
+ * Props:
+ *  initialState – already-hydrated progress (from the account); falls back to localStorage
+ *  cacheKey     – localStorage key for this account's offline copy
+ *  cloud        – { version, uploadInitial, versionKey, onUnauthorized } enables saving to the account
+ */
+export function PlannerProvider({ children, initialState = null, cacheKey, cloud = null }) {
+  const [state, setState] = useState(() => initialState || loadStoredState(buildInitialState(), cacheKey));
   const [today, setToday] = useState(getTodayDateString);
 
   const stateRef = useRef(state);
@@ -226,10 +234,134 @@ export function PlannerProvider({ children }) {
   // Keep the study-day calendar in sync with settings
   setStudyWeekdays(state.settings.preferredStudyDays || DEFAULT_STUDY_DAYS);
 
-  // Persist
+  // ---------------- Saving: local copy + account (cloud) ----------------
+  // 'local' (no account) | 'saved' | 'saving' | 'offline' | 'error'
+  const [syncStatus, setSyncStatus] = useState(cloud ? 'saved' : 'local');
+  const cloudRef = useRef(cloud);
+  cloudRef.current = cloud;
+  const versionRef = useRef(cloud?.version || 0);
+  const dirtyRef = useRef(Boolean(cloud?.uploadInitial));
+  const inflightRef = useRef(null);
+  const timerRef = useRef(null);
+  const failuresRef = useRef(0);
+  const skipNextSyncRef = useRef(!cloud?.uploadInitial);
+
+  const rememberVersion = useCallback((v) => {
+    versionRef.current = v;
+    try {
+      if (cloudRef.current?.versionKey) localStorage.setItem(cloudRef.current.versionKey, String(v));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const pushNow = useCallback(async () => {
+    clearTimeout(timerRef.current);
+    if (!cloudRef.current) return;
+    if (inflightRef.current) {
+      await inflightRef.current;
+      if (dirtyRef.current) await pushNow();
+      return;
+    }
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    setSyncStatus('saving');
+    const run = (async () => {
+      try {
+        const res = await api('/api/progress', {
+          method: 'PUT',
+          body: { state: compactState(stateRef.current), version: versionRef.current }
+        });
+        rememberVersion(res.version);
+        failuresRef.current = 0;
+        setSyncStatus(dirtyRef.current ? 'saving' : 'saved');
+      } catch (err) {
+        if (err.status === 409 && err.data) {
+          // Newer progress exists (another device or tab): load it instead of overwriting it
+          rememberVersion(err.data.version || 0);
+          if (err.data.state) {
+            bulkReplaceRef.current = true;
+            skipNextSyncRef.current = true;
+            setState(hydrateState(err.data.state, buildInitialState()));
+            toast('Loaded your latest progress', { icon: 'info', text: 'It was updated on another device.' });
+          }
+          setSyncStatus('saved');
+        } else if (err.status === 401) {
+          dirtyRef.current = true;
+          setSyncStatus('error');
+          cloudRef.current?.onUnauthorized?.();
+        } else {
+          dirtyRef.current = true;
+          failuresRef.current += 1;
+          setSyncStatus(err.status === 0 ? 'offline' : 'error');
+          const wait = Math.min(30000, 2000 * 2 ** (failuresRef.current - 1));
+          timerRef.current = setTimeout(() => pushNow(), wait);
+        }
+      }
+    })();
+    inflightRef.current = run;
+    await run;
+    inflightRef.current = null;
+    if (dirtyRef.current && failuresRef.current === 0) {
+      timerRef.current = setTimeout(() => pushNow(), 800);
+    }
+  }, [rememberVersion]);
+
+  /** Save immediately (used before logging out). */
+  const flushSync = useCallback(async () => {
+    if (dirtyRef.current) await pushNow();
+    else if (inflightRef.current) await inflightRef.current;
+  }, [pushNow]);
+
+  // Save locally on every change; save to the account shortly after
   useEffect(() => {
-    saveStateToStorage(state);
-  }, [state]);
+    saveStateToStorage(state, cacheKey);
+    if (!cloudRef.current) return;
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false;
+      return;
+    }
+    dirtyRef.current = true;
+    setSyncStatus('saving');
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => pushNow(), 1200);
+  }, [state, cacheKey, pushNow]);
+
+  // First login: upload the progress this browser already had
+  useEffect(() => {
+    if (cloudRef.current?.uploadInitial) pushNow();
+  }, [pushNow]);
+
+  // Retry when back online; save right away when the tab is hidden or closed
+  useEffect(() => {
+    if (!cloudRef.current) return undefined;
+    const onOnline = () => {
+      failuresRef.current = 0;
+      if (dirtyRef.current) pushNow();
+    };
+    const onHide = () => {
+      if (!dirtyRef.current || inflightRef.current) return;
+      dirtyRef.current = false;
+      // keepalive lets the request finish even while the page is closing
+      api('/api/progress', {
+        method: 'PUT',
+        keepalive: true,
+        body: { state: compactState(stateRef.current), version: versionRef.current }
+      })
+        .then((res) => rememberVersion(res.version))
+        .catch(() => { dirtyRef.current = true; });
+    };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') onHide(); };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearTimeout(timerRef.current);
+    };
+  }, [pushNow, rememberVersion]);
 
   // Notice midnight / returning to an open tab on a new day
   useEffect(() => {
@@ -791,7 +923,6 @@ export function PlannerProvider({ children }) {
     const fresh = buildInitialState();
     bulkReplaceRef.current = true;
     setState(fresh);
-    saveStateToStorage(fresh);
   }, []);
 
   const exportBackup = useCallback(() => {
@@ -807,7 +938,6 @@ export function PlannerProvider({ children }) {
     const restored = hydrateState(res.state, buildInitialState());
     bulkReplaceRef.current = true;
     setState(restored);
-    saveStateToStorage(restored);
     showSuccess('Backup restored', 'Your progress was restored from the backup file.');
     return true;
   }, []);
@@ -1032,7 +1162,9 @@ export function PlannerProvider({ children }) {
     resetAllProgress,
     exportBackup,
     importBackup,
-    triggerCelebration
+    triggerCelebration,
+    syncStatus,
+    flushSync
   };
 
   return <PlannerContext.Provider value={value}>{children}</PlannerContext.Provider>;
